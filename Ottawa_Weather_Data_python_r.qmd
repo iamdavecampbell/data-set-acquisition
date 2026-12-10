@@ -78,49 +78,73 @@ The weather station, year, and time resolution are all defined by the url as a R
 
 ```{python pottawa daily data, eval = FALSE}
 
-base_url = ["https://climate.weather.gc.ca/climate_data/bulk_data_e.html?format=csv&stationID=4333&Year=", "&Month=1&Day=1&timeframe=2&submit=Download+Data"]
+# choose the Ottawa weather station:
+station = 4333
+# choose the year range of interest
+years = range(1970,2025)
 
-for year in range(1970, 2023):
-    r = requests.get(base_url[0] + str(year) + base_url[1])
+# create a directory for file storage if it doesn't yet exist
+os.makedirs("Data", exist_ok=True)
 
-    with open("Data/Ottawa" + str(year) + "-daily.csv", "wb") as file:
+base_url = "https://api.weather.gc.ca/collections"
+
+for year in years:
+    url = (f"{base_url}/climate-daily/items?"
+           f"STN_ID={station}&LOCAL_YEAR={year}&limit=366&f=csv")
+    r = requests.get(url, timeout=60)
+    r.raise_for_status()
+    with open(f"Data/Ottawa{year}-daily.csv", "wb") as file:
         file.write(r.content)
 
 ```
 
-Or download a single year of daily data
+Or download the monthly summaries in one request.
 ```{python pottawa monthly data, eval = FALSE}
 
-base_url2 = "https://climate.weather.gc.ca/climate_data/bulk_data_e.html?format=csv&stationID=4333&timeframe=3&submit=Download+Data"
-
-r = requests.get(base_url2)
+url = f"{base_url}/climate-monthly/items?STN_ID={station}&limit=2500&f=csv"
+r = requests.get(url, timeout=60)
+r.raise_for_status()
 with open("Data/Ottawa-monthly.csv", "wb") as file:
-        file.write(r.content)
+    file.write(r.content)
 
 ```
 
 ## R
 
 ```{r rdatasets, eval=FALSE, message=FALSE}
-#Obtain daily data:
-base_url = c("https://climate.weather.gc.ca/climate_data/bulk_data_e.html?format=csv&stationID=4333&Year=", "&Month=1&Day=1&timeframe=2&submit=Download+Data")
-# Note:
-#timeframe=2 = daily
-#timeframe=3 = monthly
 
-destfile = list()
-for(year in 1970:2023){
-  download.file(paste0(
-                      base_url[1],year,
-                      base_url[2]),
-                      destfile = paste0("Data/Ottawa",year,"-daily.csv"))
-  }
+# choose the Ottawa weather station:
+station <- 4333
+# choose the years of interest
+years <- 1970:as.integer(format(Sys.Date(), "%Y"))
 
+# create a directory for file storage if it doesn't yet exist
+dir.create("Data", showWarnings = FALSE)
+
+# base URL.   Year will be added later in the loop
+base_url = "https://api.weather.gc.ca/collections"
+
+for(year in years){
+  url = paste0(base_url, "/climate-daily/items?STN_ID=",
+               station,
+               "&LOCAL_YEAR=", year, 
+               "&limit=366&f=csv")
+  download.file(url, destfile = paste0("Data/Station-",
+                                       station,"-",
+                                       year,"-daily.csv"))
+}
+```
+
+Or download the monthly summaries in one request.
+```{r monthly}
 
 #Obtain monthly data from 1883 - 2006
-base_url2 = c("https://climate.weather.gc.ca/climate_data/bulk_data_e.html?format=csv&stationID=4333&timeframe=3&submit=Download+Data")
-download.file(base_url2,
-                      destfile = paste0("Data/Ottawa-monthly.csv"))
+url = paste0(base_url, "/climate-monthly/items?STN_ID=",
+             station,
+             "&limit=2500&f=csv")
+download.file(url, destfile = paste0("Data/Station-",
+                                       station,
+                                     "-monthly.csv")
 
 ```
 
