@@ -52,8 +52,9 @@ import matplotlib.pyplot as plt
 ```{r rlibraries, message = FALSE}
 #libraries
 library(tidyverse)
-library(lubridate)
+library(lubridate) # handling dates
 library(RColorBrewer)
+library(jsonlite) # querying the api
 
 ```
 
@@ -62,14 +63,9 @@ library(RColorBrewer)
 
 ## RestAPI
 
-The weather station, year, and time resolution are all defined by the url as a RestAPI.  We need to loop over a list of urls for different years and download the linked files into the "Data" directory.  The urls change with parameters:
+The weather station, year, and time resolution are all defined by the url as an API.  We need to loop over a list of urls for different years and download the linked files into the "Data" directory.  The urls change with parameters.
 
-- **timeframe=2** returns 1 year of daily data.
-- **timeframe=3** returns monthly for as many years as is available.
-- Year defines a single year of data to return.  Omitting this argument and requesting monthly data returns all available years.
-- **Month** and **Day** are the numeric date values of the start of the data.
-- **stationID** can be found in the _Station Inventory EN.csv_ file alongside the RestAPI instructions  [here](https://drive.google.com/drive/folders/1WJCDEU34c60IfOnG4rv5EPZ4IhhW9vZH).  This file also provides the associated start and end years for historic data, Latitude, Longitude, and elevation for each station.
-
+First we use the API directly in a loop to obtain annual csv files of daily data.   Then we use the API to search for a weather station with monthly summaries.   Finally we construct the url to grab the monthly dataset as a csv file.
 
 ::: {.panel-tabset group="language"}
 
@@ -93,13 +89,41 @@ for year in years:
            f"STN_ID={station}&LOCAL_YEAR={year}&limit=366&f=csv")
     r = requests.get(url, timeout=60)
     r.raise_for_status()
-    with open(f"Data/Ottawa{year}-daily.csv", "wb") as file:
+    with open(f"Data/Station-{station}-{year}-daily.csv", "wb") as file:
         file.write(r.content)
 
 ```
 
-Or download the monthly summaries in one request.
+Or download the monthly summaries in one request.  To do this we need to change to a station that has monthly data.  
+
+You can use the API to search for such a station by placing a bounding box **bbox** around Ottawa with western longitude, southern latitude, eastern longitude, northern latitude.
+
+```{python papisearch, eval = TRUE}
+url = (
+    "https://api.weather.gc.ca/collections/climate-monthly/items?"
+    "bbox=-75.95,45.20,-75.45,45.55"
+    "&LOCAL_YEAR=2023&limit=1000&f=json"
+)
+
+r = requests.get(url, timeout=60)
+r.raise_for_status()
+
+result = r.json()
+
+stations = pd.DataFrame(
+    [feature["properties"] for feature in result["features"]]
+)
+
+stations.groupby(
+    ["STATION_NAME", "STN_ID", "CLIMATE_IDENTIFIER"]
+).size().reset_index(name="n")
+```
+
+
+
+Selecting a station from the airport, we can directly obtain the monthly dataset.
 ```{python pottawa monthly data, eval = FALSE}
+station = 49568
 
 url = f"{base_url}/climate-monthly/items?STN_ID={station}&limit=2500&f=csv"
 r = requests.get(url, timeout=60)
@@ -135,17 +159,31 @@ for(year in years){
 }
 ```
 
-Or download the monthly summaries in one request.
-```{r monthly}
+Or download the monthly summaries in one request.  To do this we need to change to a station that has monthly data.  
 
-#Obtain monthly data from 1883 - 2006
-url = paste0(base_url, "/climate-monthly/items?STN_ID=",
-             station,
-             "&limit=2500&f=csv")
-download.file(url, destfile = paste0("Data/Station-",
-                                       station,
-                                     "-monthly.csv")
+You can use the API to search for such a station by placing a bounding box **bbox** around Ottawa with western longitude, southern latitude, eastern longitude, northern latitude.
 
+```{r apisearch, eval = TRUE}
+url = paste0(
+  "https://api.weather.gc.ca/collections/climate-monthly/items?",
+  "bbox=-75.95,45.20,-75.45,45.55",
+  "&LOCAL_YEAR=2023&limit=1000&f=json"
+)
+result = fromJSON(url)
+
+result$features$properties |>
+  count(STATION_NAME, STN_ID, CLIMATE_IDENTIFIER)
+```
+
+
+Selecting a station from the airport, we can directly obtain the monthly dataset.
+
+```{r rmonthly, eval=FALSE}
+station = 49568
+url = paste0(base_url,
+             "/climate-monthly/items?STN_ID=",station,"&limit=2500&f=csv")
+
+download.file(url, destfile = paste0("Data/Ottawa-monthly.csv"))
 ```
 
 :::
@@ -164,7 +202,6 @@ To load the daily data into a dataframe, we loop over all the files in the curre
 filepaths = ["Data/"+f for f in os.listdir("Data") if f.endswith('-daily.csv')]
 
 df = pd.concat(map(pd.read_csv, filepaths), ignore_index = True)
-df["Date/Time"] = pd.to_datetime(df["Date/Time"])
 ```
 
 ## R
@@ -173,13 +210,15 @@ df["Date/Time"] = pd.to_datetime(df["Date/Time"])
 files2load = list.files(path="Data",pattern="daily")
 # Big loop to load and append all files,
 # but first extract the data types from a recent year:
-data_daily = read_csv(paste0("Data/","Ottawa2023-daily.csv"))
-columntypes = data_daily %>% summarise_all(class) |> as.list()
+data_daily = read_csv(paste0("Data/Station-4333-2022-daily.csv"))
+columntypes = lapply(data_daily,function(x){class(x)[1]})
 # then use bind_rows to ensure all columns are properly aligned:
 for(year in 1:(length(files2load)-1)){
   data_daily = bind_rows(data_daily,
                          read_csv(paste0("Data/",files2load[year]),
-                                  col_types = columntypes))
+                                         col_types = columntypes
+                         )
+                      )
 }
 
 
@@ -196,9 +235,9 @@ for(year in 1:(length(files2load)-1)){
 
 sb.set_style("darkgrid")
 sb.lineplot(data = df,
-            x = "Date/Time",
-            y = "Mean Temp (°C)",
-            hue = "Year")
+            x = "LOCAL_DAY",
+            y = "MEAN_TEMPERATURE",
+            hue = "LOCAL_YEAR")
 plt.legend('', frameon = False)
 plt.title("Daily Mean Temperatures")
 plt.show();
@@ -208,7 +247,9 @@ plt.show();
 ```{r rdaily mean temp plots}
 # convert all column names to valid R syntax:
 data_daily = data_daily |> rename_all(make.names)
-ggplot(data_daily,aes(x=Date.Time,y=Mean.Temp...C.,colour=factor(Year)))+
+ggplot(data_daily,aes(x = LOCAL_DATE,
+                      y = MEAN_TEMPERATURE,
+                      colour = factor(LOCAL_YEAR)))+
   geom_line()+
   ggtitle("Daily Mean Temperatures")+
   theme(legend.position = "none") 
@@ -223,17 +264,17 @@ However it is tricky to see a change in a few degrees given the enormous seasona
 ## Python
 ```{python pJuly max and Jan min plot}
 
-july = df[df["Month"] == 7].groupby("Year").agg(
-july_meanmax = pd.NamedAgg(column = "Max Temp (°C)", aggfunc = 'mean'))
+july = df[df["LOCAL_MONTH"] == 7].groupby("LOCAL_YEAR").agg(
+july_meanmax = pd.NamedAgg(column = "MAX_TEMPERATURE", aggfunc = 'mean'))
 
-january = df[df["Month"] == 1].groupby("Year").agg(
-jan_meanmin = pd.NamedAgg(column = "Min Temp (°C)", aggfunc = 'mean'))
+january = df[df["LOCAL_MONTH"] == 1].groupby("LOCAL_YEAR").agg(
+jan_meanmin = pd.NamedAgg(column = "MIN_TEMPERATURE", aggfunc = 'mean'))
 
 sb.lineplot(data = july,
-            x = "Year",
+            x = "LOCAL_YEAR",
             y = "july_meanmax")
 sb.lineplot(data = january,
-            x = "Year",
+            x = "LOCAL_YEAR",
             y = "jan_meanmin")
 plt.legend('', frameon = False)
 plt.ylabel("Degrees C")
@@ -257,22 +298,24 @@ plt.show();
 ```{r rJuly max and Jan min plot}
 
 MeanOfJulyMax = data_daily |> 
-  filter(Month == "07") |> 
-  group_by(Year) |> 
-  summarise(MeanOfJulyMax=mean(Max.Temp...C.)) |>
+  filter(LOCAL_MONTH == "07") |> 
+  group_by(LOCAL_YEAR) |> 
+  summarise(MeanOfJulyMax=mean(MAX_TEMPERATURE)) |>
   ungroup() 
 
 MeanOfJanMin = data_daily |> 
-  filter(Month == "01") |> 
-  group_by(Year) |> 
-  summarise(MeanOfJanMin=mean(Min.Temp...C.)) |>
+  filter(LOCAL_MONTH == "01") |> 
+  group_by(LOCAL_YEAR) |> 
+  summarise(MeanOfJanMin=mean(MIN_TEMPERATURE)) |>
   ungroup() 
 
 
 
 ggplot()+
-  geom_line(data = MeanOfJulyMax, aes(x=Year,y=MeanOfJulyMax , color="red"))+
-  geom_line(data = MeanOfJanMin,  aes(x=Year,y=MeanOfJanMin,color="blue"))+
+  geom_line(data = MeanOfJulyMax, aes(x = LOCAL_YEAR,
+                                      y = MeanOfJulyMax , color="red"))+
+  geom_line(data = MeanOfJanMin,  aes(x = LOCAL_YEAR,
+                                      y = MeanOfJanMin,color="blue"))+
   ggtitle("Means of the July Max and Jan Min Temperatures")+
   labs(x = "Year", y="degrees C")+
   theme(legend.position = "none") 
@@ -283,7 +326,8 @@ ggplot()+
 MeanOfJulyMax |> 
     left_join(MeanOfJanMin) |>
     ggplot()+
-    geom_point(aes(x=MeanOfJulyMax,y=MeanOfJanMin, colour = Year), size = 5)
+    geom_point(aes(x = MeanOfJulyMax,
+                   y = MeanOfJanMin, colour = LOCAL_YEAR), size = 5)
 
 
 ```
@@ -305,15 +349,15 @@ for f in os.listdir("Data/"):
     if f.endswith("monthly.csv"):
         filepath = f
         break
-ottawa_monthly =pd.read_csv("Data/"+filepath)
+ottawa_monthly = pd.read_csv("Data/"+filepath)
 #convert the dates into valid date format by arbitrarily selecting the 1st of the month to complete the date
-ottawa_monthly["Date/Time"] = pd.to_datetime(ottawa_monthly["Date/Time"])
+ottawa_monthly["LOCAL_DATE"] = pd.to_datetime(ottawa_monthly["LOCAL_DATE"])
 
 fig, ax = plt.subplots(figsize=(8, 5), constrained_layout=True)
 sb.lineplot(data = ottawa_monthly,
-            x = "Date/Time",
-            y = "Mean Temp (°C)",
-            hue = "Year",
+            x = "LOCAL_DATE",
+            y = "MEAN_TEMPERATURE",
+            hue = "LOCAL_YEAR",
             ax = ax)
 ax.legend('', frameon = False)
 ax.set_title("Monthly Mean Temperatures")
@@ -331,12 +375,14 @@ file2load = list.files("Data",pattern="monthly")
 data_monthly = read_csv(paste0("Data/",file2load)) |> 
                rename_all(make.names)
 #convert the dates into valid date format by arbitrarily selecting the 1st of the month to complete the date
-data_monthly$Date.Time = as_date(data_monthly$Date.Time,format = "%Y-%m")
+data_monthly$LOCAL_DATE = as_date(data_monthly$LOCAL_DATE,format = "%Y-%m")
 
 
 data_monthly |> 
 ggplot(
-       aes(x=Date.Time,y=Mean.Temp...C.,colour=factor(Year)))+
+       aes(x = LOCAL_DATE,
+           y = MEAN_TEMPERATURE,
+           colour=factor(LOCAL_YEAR)))+
   geom_line()+
   ggtitle("Monthly Mean Temperatures")+
   labs(x = "Year", y="degrees C")+
