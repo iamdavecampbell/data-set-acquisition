@@ -5,7 +5,7 @@ date: '2024-07-10'
 slug: 
 execute:
   render: auto
-categories: ["Ottawa", "Spatial Data Set", "Open Street Maps", "csv files","Software:Python","Software:R"]
+categories: ["Ottawa", "Spatial Data Set", "Open Street Maps", "API","Software:Python","Software:R"]
 subtitle: ''
 summary: 'Retrieving Open Ottawa Data and producing plots using Open Street Maps'
 output: html_document
@@ -24,9 +24,15 @@ knitr::opts_chunk$set(echo = TRUE)
 
 [Open Ottawa](https://open.ottawa.ca/) is an open-access data portal designed to provide accessible datasets from municipal data sources. Users can access datasets from a variety of municipal departments including Parks, Public Health, Water Treatment, and many others. All data from this portal is subject to [Open Data Licence Version 2.0](https://open.ottawa.ca/pages/open-data-licence). Information released under this licence may be copied, modified, published, adapted, or otherwise used for any lawful purpose, as long as a data attibution from the information provider is included. When using information from multiple providers, the following attribution must be used: Contains information licensed under the Open Government Licence – City of Ottawa.
 
-## Plotting Geographical Data Points on Open Street Maps
+Open Ottawa datasets are available to download as CSVs that can be found when visiting the website in a browser, however the download URL is generated on demand, and expires shortly, within a few days,
+or sometimes even hours. For this reason, when revisiting a dataset, you may have to navigate to the dataset's "About" page and regenerate a download link.
+For a more robust approach, we use the API and obtain the data programmatically.
 
-::: {.panel-tabset}
+
+First, set up the libraries.
+
+
+::: {.panel-tabset group="language"}
 
 ## Python
 ```{python packages}
@@ -35,6 +41,9 @@ import pandas as pd
 import geopandas as gp
 import mapclassify
 import folium
+import requests
+import matplotlib.pyplot as plt
+from io import BytesIO
 
 ```
 
@@ -44,214 +53,267 @@ import folium
 library(leaflet) 
 library(sf)
 library(tidyverse)
-library(OpenStreetMap)
+library(httr2)
 
 ```
 
 :::
 
-A word about retrieving Open Ottawa Data.
-
-Open Ottawa datasets are available to download as CSVs, however the download URL is generated on demand, and expires shortly, within a few days,
-or sometimes even hours. For this reason, when revisiting a dataset, you may have to navigate to the dataset's "About" page and regenerate a download link.
 
 
-### Service Requests 
+## Searching the Open Ottawa catalogue
+
+First we use the API to search the data catalog, then we download and plot the data.  The [Open Ottawa Search API](https://open.ottawa.ca/api/search/definition/) accepts a keyword or phrase in the search query `q`. Each result describes a dataset. We include limit controls to keep the output tidy for this example.
+
+The API queries are built up off of the base url [https://open.ottawa.ca/api/search/v1/collections/dataset/items](https://open.ottawa.ca/api/search/v1/collections/dataset/items) and query values are constructed to fill out the url.
+
+We use general search terms to showcase the variety of available datasets and then later extract the exact match of interest. If datasets change names, then the code will need updating since we eventually grab it using an exact name match.
+
+::: {.panel-tabset group="language"}
+
+## Python
+
+```{python pdatasearch}
+catalogue = "https://open.ottawa.ca/api/search/v1/collections/dataset/items"
+
+def search_ottawa(term):
+    response = requests.get(catalogue, params={"q": term, "limit": 10}, timeout=60)
+    response.raise_for_status()
+    return pd.DataFrame([
+        {"title": item["properties"]["title"], "id": item["id"]}
+        for item in response.json()["features"]
+    ], columns=["title", "id"])
+
+
+service_results = search_ottawa("Monthly Service Requests")
+collision_results = search_ottawa("collision data")
+print(service_results)
+print(collision_results)
+```
+
+
+## R
+
+```{r rdatasearch}
+catalogue = "https://open.ottawa.ca/api/search/v1/collections/dataset/items"
+
+search_ottawa <- function(term) {
+  results <- request(catalogue) |>
+    req_url_query(q = term, limit = 10) |>
+    req_perform() |>
+    resp_body_json()
+    tibble(title = map_chr(results$features, \(item) item$properties$title),
+         id = map_chr(results$features, "id"))
+}
+
+(service_results <- search_ottawa("Monthly Service Requests"))
+(collision_results <- search_ottawa("collision data"))
+
+```
+
+:::
+
+
+
+## Service Requests 
+
+We'll start with the **2022 Monthly Service Requests** dataset.   The Service Requests catalogue item links to a CSV maintained by the City. Seeing the exact name match in the **title** of the search results, we can grab this data directly using its **id**. We'll use the ArcGIS API for its current download URL. The dataset headers are bilingual (because it's Ottawa). We keep the English field names and select requests whose description contains **Park** (via `str.contains` in python or `str_detect` in R), so that we catch things like “Park Maintenance”. We need to set geographic bounds to filter out missing location values that were coded as occurring in the Atlantic Ocean, along the equator (Ottawa is definitely not over there).
 
 ::: {.panel-tabset}
 
 ## Python
 ```{python pservice request dataset}
+# basic url
+portal = "https://www.arcgis.com/sharing/rest/content/items/"
+# specific dataset name
+service_id = service_results.loc[service_results["title"] == "2022 Monthly Service Requests", "id"].item()
+# full url for the dataset:
+item_url = portal + service_id
 
-#https://open.ottawa.ca/datasets/8a5030af268a4a3485b72356dd7dfa85/about
-
-service = pd.read_csv("311opendata_currentyear")
-
-service.head()
-
-```
+metadata = requests.get(item_url, params={"f": "json"}, timeout=60)
+metadata.raise_for_status()
+response = requests.get(metadata.json()["url"], timeout=120)
+response.raise_for_status()
+service = pd.read_csv(BytesIO(response.content), encoding="utf-8-sig", low_memory=False)
 
 
-```{python pservice data cleaning}
+service.columns = service.columns.str.split("|", regex=False).str[0].str.strip()
+for field in ["Latitude", "Longitude"]:
+    service[field] = pd.to_numeric(service[field], errors="coerce")
 
-service.columns = service.columns.str.split("|").str[0].str.rstrip()
-
-```
-
-## R
-```{r service request dataset}
-
-#https://open.ottawa.ca/datasets/8a5030af268a4a3485b72356dd7dfa85/about
-
-csv_path <- ("311opendata_currentyear")
-
-service <- read_csv(csv_path)
-
-head(service)
-
-```
-
-```{r service data prep}
-
-colnames(service) <- sub(" \\|.*", "", colnames(service))
-service <- service |> rename_all(make.names)
-
-```
-
-:::
-
-Some service requests do not include location data. Let's filter those out.
-
-::: {.panel-tabset}
-
-## Python
-```{python pservice locations}
-
-service_locations = service[~service["Latitude"].str.contains("N")]
-
-service_locations.tail()
-
+park = service.loc[
+    service["Description"].str.contains("Park", case=False, na=False)
+    & service["Latitude"].between(44.9, 45.6)
+    & service["Longitude"].between(-76.4, -75.2)
+].copy()
+parks = gp.GeoDataFrame(park, geometry=gp.points_from_xy(park.Longitude, park.Latitude),
+                        crs=4326)
+                        
+                        
 ```
 
 ## R
-```{r rservice locations}
+```{r rservice request dataset}
 
-parkservice <- service |> filter(!str_detect(Latitude, 'N'))|>
-               filter(str_detect(Description, "Park")) |>
-               st_as_sf(coords = c("Longitude", "Latitude")) |>
-               st_coordinates()
-
-service_locations <- service |> filter(!str_detect(Latitude, 'N'))
+portal <- "https://www.arcgis.com/sharing/rest/content/items/"
+service_id <- service_results |> 
+  filter( title == "2022 Monthly Service Requests") |> 
+  pull(id)
+item_url <- paste0(portal, service_id)
+item <- request(item_url) |> req_url_query(f = "json") |>
+  req_perform() |> resp_body_json()
+body <- request(item$url) |> req_timeout(120) |> req_perform() |> resp_body_raw()
+service <- readr::read_csv(body, col_types = cols(.default = col_character()))
+names(service) <- str_trim(str_split_i(names(service), fixed("|"), 1))
+parks <- service |>
+  mutate(across(c(Longitude, Latitude), ~ suppressWarnings(as.numeric(.x)))) |>
+  filter(str_detect(Description, regex("Park", ignore_case = TRUE)),
+         between(Latitude, 44.9, 45.6), between(Longitude, -76.4, -75.2)) |>
+  st_as_sf(coords = c("Longitude", "Latitude"), crs = 4326)
 
 ```
+
 
 :::
 
 
-After initially plotting all points, I noticed that there was a service request apparently placed from the Pacific Ocean near Africa. Clearly there was a data input error. It's worth filtering for latitudes containing 45 (which reflect Ottawa).
+
+
+### Static maps
+
+Static plots are great for documents, printing, and small datasets. Ottawa's [municipal ward boundaries](https://maps.ottawa.ca/arcgis/rest/services/AdministrativeAreas/MapServer/0) give the points geographic context. Both maps draw the same ward polygons and place one red point at each park request with a usable location. 
 
 
 
-
-::: {.panel-tabset}
+::: {.panel-tabset group="language"}
 
 ## Python
-```{python service map}
 
-service_geo = gp.GeoDataFrame(
-    service_locations, geometry=gp.points_from_xy(service_locations["Longitude"],
-    service_locations["Latitude"]))
-
-service_geo[service_geo["Latitude"].str.contains("45")].explore()
-
-
-
-
-
-
-
+```{python python-static}
+ward_url = ("https://maps.ottawa.ca/arcgis/rest/services/AdministrativeAreas/"
+            "MapServer/0/query?where=1%3D1&outFields=*&outSR=4326&f=geojson")
+wards = gp.read_file(ward_url).to_crs(26918)
+ax = wards.plot(color="#f3f3ed", edgecolor="#777777", linewidth=0.6, figsize=(8, 6))
+parks.to_crs(26918).plot(ax=ax, color="#b63132", markersize=6, alpha=0.65)
+ax.set(title="Park service requests in Ottawa")
+ax.set_axis_off()
+plt.show()
 ```
 
 ## R
 
-
-First make static plots, then make plots that are zoom-able.   In both cases data must be converted into numeric latitude and longitude.  
-With static plots, we need to draw a background for a pre-defined region and then add the points.
-
-```{r rstatic}
-
-# filter data:
-parkservice <- service |> filter(!str_detect(Latitude, 'N'))|>
-                filter(str_detect(Description, "Park")) |>
-               st_as_sf(coords = c("Longitude", "Latitude")) |>
-               st_coordinates()
-# get the map based on the region and zoom level
-sa_map <- openmap(c(45.6,-75.25), c(45,-76.25), 
-                  zoom = 10,
-                  type = "esri-topo", mergeTiles = TRUE)
-# project the map into the region of interest
-sa_map2 <- openproj(sa_map)
-
-# Pass the open street map object into the plotting function
-autoplot.OpenStreetMap(sa_map2) + 
-  geom_point(data = parkservice,
-             aes(x = X, y = Y), # overlay the points
-             colour = "red", size =  2.5) +
-  xlab("Longitude (°E)") + ylab("Latitude (°S)")
-
-
+```{r r-static}
+ward_url <- paste0("https://maps.ottawa.ca/arcgis/rest/services/AdministrativeAreas/",
+                   "MapServer/0/query?where=1%3D1&outFields=*&outSR=4326&f=geojson")
+wards <- st_read(ward_url, quiet = TRUE)
+ggplot() +
+  geom_sf(data = wards, fill = "#f3f3ed", colour = "#777777", linewidth = 0.3) +
+  geom_sf(data = parks, colour = "#b63132", size = 1, alpha = 0.65) +
+  coord_sf(crs = 26918) +
+  labs(title = "Park service requests in Ottawa") +
+  theme_void()
 ```
 
-Use leaflet for zoom-able maps.
+:::
 
-```{r park service map}
+## Interactive Maps: Leaflet
 
-parkservice <- service_locations |> filter(str_detect(Latitude, "45")) |>
-               filter(str_detect(Description, "Park")) |>
-               st_as_sf(coords = c("Longitude", "Latitude")) |>
-               st_coordinates()
+Interactive maps give you the ability to zoom in and see extra info from hovering over data points. Here we use leaflet to construct javascript plots.   
+::: {.panel-tabset group="language"}
 
-leaflet() |>
+## Python
+
+```{python python-park-map}
+#| results: asis
+request_fields = ["Service Request ID", "Description", "Status", "Opened Date", "Ward", "Channel"]
+park_map = parks[request_fields + ["geometry"]].explore(tooltip=request_fields)
+print(park_map._repr_html_())
+```
+
+## R
+
+```{r r-park-map}
+# Build a multiline label for each point using the selected columns.
+hover_labels <- function(points, fields) {
+  values <- st_drop_geometry(points)[fields]
+  pmap(values, function(...) {
+    row <- as.character(c(...))
+    row[is.na(row)] <- "Unknown"
+    lines <- paste0(htmltools::htmlEscape(fields), ": ", htmltools::htmlEscape(row))
+    htmltools::HTML(paste(lines, collapse = "<br>"))
+  })
+}
+
+request_fields <- c("Service Request ID", "Description", "Status", "Opened Date", "Ward", "Channel")
+leaflet(parks) |>
   addTiles() |>
-  addMarkers(data = parkservice)
-
+  addCircleMarkers(radius = 5, stroke = FALSE, fillOpacity = 0.75,
+                   label = hover_labels(parks, request_fields))
 ```
 
 :::
+
+
+
 
 ### Traffic Collisions
 
-::: {.panel-tabset}
+The [2020 collision layer](https://services.arcgis.com/G6F8XLCl5KtAlZ2G/arcgis/rest/services/2020_Tabular_Transportation_Collision_Data/FeatureServer/0) supports spatial queries. We ask for sideswipes on the server to reduce the number of results. These show up as impact codes **04 - Sideswipe**, so we use a substring match. Both ArcGIS clients handle the layer's 1,000-record page limit. Hover over a collision to inspect its location, impact type, injury classification, light and road conditions.
+
+::: {.panel-tabset group="language"}
 
 ## Python
-```{python ptraffic collision dataset}
 
-#https://open.ottawa.ca/datasets/ottawa::2020-tabular-transportation-collision-data/about
+```{python python-collisions}
+from arcgis.features import FeatureLayer
 
-traffic = pd.read_csv("2020_Tabular_Transportation_Collision_Data.csv")
+collision_id = item_id(collision_results, "2020 Tabular Transportation Collision Data")
+metadata = requests.get(portal + collision_id, params={"f": "json"}, timeout=60)
+metadata.raise_for_status()
+layer_url = metadata.json()["url"].rstrip("/")
+if layer_url.lower().endswith("featureserver"):
+    from arcgis.features import FeatureLayerCollection
+    layer, = FeatureLayerCollection(layer_url).layers
+    layer_url = layer.url
+collision_fields = ["Location", "Initial_Impact_Type", "Classification_of_Accident",
+                    "Light", "Road_Surface_Condition"]
+records = FeatureLayer(layer_url).query(
+    where="Initial_Impact_Type LIKE '%Sideswipe%'",
+    out_fields=",".join(collision_fields), out_sr=4326, return_all_records=True
+)
+import json
+traffic = gp.GeoDataFrame.from_features(json.loads(records.to_geojson)["features"], crs=4326)
+traffic = traffic.loc[traffic.geometry.notna()]
+```
 
-traffic.head()
-
+```{python python-collision-map}
+#| results: asis
+collision_map = traffic.explore(tooltip=collision_fields)
+print(collision_map._repr_html_())
 ```
 
 ## R
-```{r rtraffic collision dataset}
 
-#https://open.ottawa.ca/datasets/ottawa::2020-tabular-transportation-collision-data/about
+```{r r-collisions}
+library(arcgislayers)
 
-csv_path <- "2020_Tabular_Transportation_Collision_Data.csv"
-
-traffic = read_csv(csv_path)
-
-head(traffic)
-
-```
-:::
-
-
-::: {.panel-tabset}
-
-## Python
-```{python psideswipe map}
-
-traffic_geo = gp.GeoDataFrame(
-    traffic, geometry=gp.points_from_xy(traffic["Longitude"],
-    traffic["Latitude"]))
-
-traffic_geo.explore()
-
+collision_id <- item_id(collision_results, "2020 Tabular Transportation Collision Data")
+layer <- arc_open(collision_id, token = NULL)
+if (inherits(layer, "FeatureServer")) {
+  layer <- get_layer(layer, id = layer$layers$id, token = NULL)
+}
+collision_fields <- c("Location", "Initial_Impact_Type", "Classification_of_Accident",
+                      "Light", "Road_Surface_Condition")
+traffic <- layer |>
+  arc_select(fields = collision_fields, where = "Initial_Impact_Type LIKE '%Sideswipe%'",
+             crs = st_crs(4326), token = NULL)
 ```
 
-## R
-```{r rsideswipe map}
-
-sideswipe_latlong <- traffic |> filter(str_detect(Initial_Impact_Type, "Sideswipe")) |>
-                     st_as_sf(coords = c("Longitude", "Latitude")) |>
-                     st_coordinates()
-                     
-leaflet() |>
+```{r r-collision-map}
+leaflet(traffic) |>
   addTiles() |>
-  addMarkers(data = sideswipe_latlong)
+  addCircleMarkers(radius = 5, stroke = FALSE, fillOpacity = 0.75,
+                   label = hover_labels(traffic, collision_fields))
 ```
 
 :::
