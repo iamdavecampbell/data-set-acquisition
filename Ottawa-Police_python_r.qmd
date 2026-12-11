@@ -35,19 +35,13 @@ Ottawa Police's [Community Safety Data Portal](https://data.ottawapolice.ca/) is
 
 ## Python
 ```{python pmodules}
+from pathlib import Path
+import json
+import pandas as pd
+import geopandas as gp
 
-import pandas as pd 
-import geopandas as gp # Useful for manipulating geographic data in dataframes
-import mapclassify # Geopandas uses these to produce plots on Open Street Maps 
-import folium # Geopandas uses these to produce plots on Open Street Maps 
-
-# Import the GIS class to connect to ArcGIS Online or Enterprise
-# This provides authentication and access to your content (maps, layers, services)
-from arcgis.gis import GIS
-
-# Import FeatureLayer to interact with a specific feature layer (vector data with attributes)
-# This allows you to query, read, and update data in a hosted layer
-from arcgis.features import FeatureLayer
+cache_dir = Path("_ops_downloads")
+cache_dir.mkdir(exist_ok=True)
 
 ```
 
@@ -85,31 +79,20 @@ We'll begin by searching the catalog for data assets.  The search returns a cata
 
 ```{python data}
 #| message: false
-#| eval: true
+catalogue_file = cache_dir / "layers.json"
 
-# Connect anonymously to the public ArcGIS Online portal by creating GIS object. 
-# See ArcGIS documentation for details
-gis = GIS("https://www.arcgis.com", anonymous=True)
+if catalogue_file.exists():
+    items_dict = json.loads(catalogue_file.read_text())
+else:
+    from arcgis.gis import GIS
+    gis = GIS("https://www.arcgis.com", anonymous=True)
+    services = gis.content.search(query="owner:OttawaPoliceService",
+                                  item_type="Feature Layer", max_items=100)
+    items_dict = {item.title: layer.url for item in services for layer in item.layers}
+    catalogue_file.write_text(json.dumps(items_dict))
 
-# This method searches on ArcGIS Online with the provided query.
-# In this case we filter data owned and provided by Ottawa Police Service 
-# See links to documentation below
-search_items = gis.content.search(query="owner:OttawaPoliceService", item_type="Feature Layer", max_items=10)
-                                
-items_dict = {} # Store search results in a dictionary                                
-
-# Then we obtain the max of 10 results (specified above) with the Feature Layer type      
-if search_items is not None:
-  for item in search_items:
-    if item.url: # Check if item has RestAPI Url
-      # Check if layers/tables exist and are not empty
-      if hasattr(item, 'layers') and item.layers is not None:
-        for layer in item.layers:
-          items_dict[item.title] = layer.url
-      if hasattr(item, 'tables') and item.tables is not None:
-        for table in item.tables:
-          items_dict[item.title] = table.url
 print(items_dict)
+
 ```
 
 ## R
@@ -119,6 +102,7 @@ print(items_dict)
 The R package [arcgisutils](https://developers.arcgis.com/r-bridge/api-reference/arcgisutils/search_items.html) provides the equivalent of Python's `gis.content.search()`. Setting `token = NULL` makes the request anonymous even if you have signed in previously. You can run these examples without an ArcGIS account.  If you have a token, you can provide `token_response` in place of `NULL`
 
 ```{r search-ops}
+#| cache: true
 items <- search_items(
   owner = "OttawaPoliceService",
   item_type = "Feature Service",
@@ -141,39 +125,52 @@ To showcase how to pull and plot data, we start with bike thefts.
 ::: {.panel-tabset group="language"}
 
 ## Python
+
+In the python version we build a little helper file that first checks if the dataset is cached.   It relies on the existence of **items_dict** from the search if it needs to download the data.
+
 ```{python pbicycle thefts dataset}
 #| eval: true
-layer_url = items_dict["Bike Theft Open Data"]
-layer = FeatureLayer(layer_url)
+# look for a cached version of the data
+# if it exists then load it, otherwise download, subset, and save it
+def download_points(title, where, fields, filename):
+    path = cache_dir / filename
+    if path.exists():
+        return pd.read_parquet(path)
 
-bike_thefts = layer.query(where="1=1", out_fields="*", as_df=True)
+    from arcgis.features import FeatureLayer
+    layer = FeatureLayer(items_dict[title])
+    rows = layer.query(where=where, out_fields=fields, out_sr=4326, as_df=True)
+    data = pd.DataFrame(rows[fields.split(",")]).copy()
+    data["x"] = rows["SHAPE"].map(lambda point: point.get("x") if point else None)
+    data["y"] = rows["SHAPE"].map(lambda point: point.get("y") if point else None)
+    data.to_parquet(path, index=False)
+    return data
 
-# since there may be missing values:
-bike_thefts['x'] = bike_thefts["SHAPE"].apply(lambda p: p.get("x", None) if p is not None else None)
-bike_thefts['y'] = bike_thefts["SHAPE"].apply(lambda p: p.get("y", None) if p is not None else None)
-bike_thefts.head()
+# load / obtain the datafile
+expensive_bikes = download_points("Bike Theft Open Data", "BIKE_VALUE > 2000",
+                                 "BIKE_VALUE", "bikes_over_2000.parquet")
+expensive_bikes.head()
 
 ```
 
 [Folium](https://python-visualization.github.io/folium/) lets us make interactive Leaflet maps in Python. The GeoPandas method `.explore()` builds a Folium map and uses OpenStreetMap tiles by default.
 
-We will use the same coordinate conversion for all three maps. ArcGIS tells us which coordinate system the data use through `spatial.sr`. We tell GeoPandas how to interpret the original coordinates, then convert them to longitude and latitude (EPSG 4326).
+The query asks ArcGIS for longitude and latitude (`out_sr=4326`). Both maps use those coordinates. The first render saves the Python downloads in `_ops_downloads` so subsequent renders can rebuild the maps from local data. Delete this folder to refresh the downloads or after changing a query.
 
 
 
 
 ```{python pexpensive bicycle thefts map}
 #| results: asis
-#| eval: false
-expensive_bikes = bike_thefts.loc[bike_thefts["BIKE_VALUE"] > 2000, ["x", "y"]]
+#| eval: true
 
 data = expensive_bikes.dropna(subset=["x", "y"])
 points = gp.points_from_xy(data["x"], data["y"])
-locations = gp.GeoDataFrame(data, geometry=points, crs=4326)
+locations = gp.GeoDataFrame(geometry=points, crs=4326)
 
 
 bike_map = locations.explore(marker_type="marker", tooltip=False)
-bike_map
+print(bike_map._repr_html_())
 ```
 
 
@@ -184,7 +181,8 @@ To download observations, we open the chosen service with `arc_open()`, identify
 Each example uses a single spatial layer. If a service contains several layers, supply the desired layer ID. Requesting **EPSG 4326** gives us longitude and latitude for Leaflet. The returned `sf` object already contains the geometry.
 
 ```{r rbike thefts dataset}
-
+#| cache: true
+#| message: false
 dataset = "Bike Theft Open Data"
   
 url <- items |>
@@ -228,24 +226,38 @@ leaflet() |>
 
 For this map, we'll expand the utility of leafter by changing the point colours and by providing hover over information.  Colours will be set by the time of day of the crime, hovering over a point will show the weekday and recorded hour.
 
+Since the dataset is large, we show how to download it, but only actually do so if it hasn't been previously cached.  To further speed up the quarto render we only fetch the coordinates that are needed for the map.
+
 ::: {.panel-tabset group="language"}
 
 ## Python
 ```{python pcrime dataset }
 #| eval: true
-layer_url = items_dict["Criminal Offences Open Data"]
-layer = FeatureLayer(layer_url)
+# The lists of offences and years use attributes only.
+summary_file = cache_dir / "offences_and_years.parquet"
+# check if the dataset already exists.
+if summary_file.exists():
+    crime = pd.read_parquet(summary_file)
+else:
+    from arcgis.features import FeatureLayer
+    layer = FeatureLayer(items_dict["Criminal Offences Open Data"])
+    rows = layer.query(where="1=1", out_fields="OFF_CATEG,YEAR",
+                       return_geometry=False, as_df=True)
+    crime = pd.DataFrame(rows[["OFF_CATEG", "YEAR"]]).drop_duplicates()
+    crime.to_parquet(summary_file, index=False)
 
-crime = layer.query(where="1=1", out_fields="*", as_df=True)
-crime['x'] = crime['SHAPE'].apply(lambda geo: geo['x'] if geo and 'x' in geo else None)
-crime['y'] = crime['SHAPE'].apply(lambda geo: geo['y'] if geo and 'y' in geo else None)
-
+# Only fetch coordinates for the incidents that appear on the map.
+break_ins = download_points("Criminal Offences Open Data",
+                            "OFF_CATEG = 'Break and Enter' AND YEAR = 2023",
+                            "TOD,WEEKDAY,OCC_HOUR", "break_ins_2023.parquet")
 
 ```
 
 ## R
 ```{r rcrime dataset}
-
+#| cache: true
+#| message: false
+# here caching is handled through the quarto option cache: true
 dataset = "Criminal Offences Open Data"
   
 url <- items |>
@@ -257,7 +269,6 @@ layer_id <- service$layers$id
 layer <- get_layer(service, id = layer_id, token = NULL)
 
 crime <- arc_select(layer, crs = sf::st_crs(4326), token = NULL)
-
 
 ```
 
@@ -311,9 +322,8 @@ colours = ["#FBCB43", "#D95524", "#34306B"]
 
 
 ```{python leafter_equiv}
-#| eval: false
-keep = (crime["OFF_CATEG"] == "Break and Enter") & (crime["YEAR"] == 2023)
-break_ins = crime.loc[keep, ["x", "y", "TOD", "WEEKDAY", "OCC_HOUR"]].copy()
+#| eval: true
+#| results: asis
 
 break_ins["Time of day"] = break_ins["TOD"].str.strip().str.title()
 weekday = break_ins["WEEKDAY"].astype("string").fillna("Unknown weekday")
@@ -324,7 +334,7 @@ break_ins["When"] = weekday + ", at time: " + hour.fillna("Unknown hour")
 
 data = break_ins.dropna(subset=["x", "y"])
 points = gp.points_from_xy(data["x"], data["y"])
-locations = gp.GeoDataFrame(data, geometry=points, crs=4326)
+locations = gp.GeoDataFrame(data[["Time of day", "When"]], geometry=points, crs=4326)
 
 
 crime_map = locations.explore(
@@ -335,7 +345,7 @@ crime_map = locations.explore(
     missing_kwds={"color": "#888888"}
 )
 
-crime_map._repr_html_()
+print(crime_map._repr_html_())
 ```
 
 ## R
