@@ -5,7 +5,7 @@ date: '2024-07-10'
 slug: 
 execute:
   render: auto
-categories: ["Ottawa", "Spatial Data Set", "Open Street Maps", "API","Software:Python","Software:R"]
+categories: ["Ottawa", "Spatial Data Set", "Open Street Maps","zipfiles", "API","GIS","Software:Python","Software:R"]
 subtitle: ''
 summary: 'Retrieving Open Ottawa Data and producing plots using Open Street Maps'
 output: html_document
@@ -44,6 +44,9 @@ import folium
 import requests
 import matplotlib.pyplot as plt
 from io import BytesIO
+from zipfile import ZipFile
+from html import unescape
+from arcgis.features import FeatureLayer
 
 ```
 
@@ -54,6 +57,7 @@ library(leaflet)
 library(sf)
 library(tidyverse)
 library(httr2)
+library(arcgislayers)
 
 ```
 
@@ -106,7 +110,7 @@ search_ottawa <- function(term) {
          id = map_chr(results$features, "id"))
 }
 
-(service_results <- search_ottawa("Monthly Service Requests"))
+(service_results <- search_ottawa("Service Requests"))
 (collision_results <- search_ottawa("collision data"))
 
 ```
@@ -117,7 +121,7 @@ search_ottawa <- function(term) {
 
 ## Service Requests 
 
-We'll start with the **2022 Monthly Service Requests** dataset.   The Service Requests catalogue item links to a CSV maintained by the City. Seeing the exact name match in the **title** of the search results, we can grab this data directly using its **id**. We'll use the ArcGIS API for its current download URL. The dataset headers are bilingual (because it's Ottawa). We keep the English field names and select requests whose description contains **Park** (via `str.contains` in python or `str_detect` in R), so that we catch things like “Park Maintenance”. We need to set geographic bounds to filter out missing location values that were coded as occurring in the Atlantic Ocean, along the equator (Ottawa is definitely not over there).
+We'll start with the **2022 Monthly Service Requests** dataset.   The Service Requests catalogue item links to a zip file containing our target csv. Seeing the exact name match in the **title** of the search results, we can grab this file using its **id**. We'll use the ArcGIS API for its current download URL. The dataset headers are bilingual (because it's Ottawa). We keep the English field names and select requests whose description contains **Park** (via `str.contains` in python or `str_detect` in R), so that we catch things like “Park Maintenance”. We need to set geographic bounds to filter out missing location values that were coded as occurring in the Atlantic Ocean, along the equator (Ottawa is definitely not over there).
 
 ::: {.panel-tabset}
 
@@ -125,52 +129,37 @@ We'll start with the **2022 Monthly Service Requests** dataset.   The Service Re
 ```{python pservice request dataset}
 # basic url
 portal = "https://www.arcgis.com/sharing/rest/content/items/"
-# specific dataset name
+# specified dataset name
 service_id = service_results.loc[service_results["title"] == "2022 Monthly Service Requests", "id"].item()
 # full url for the dataset:
-item_url = portal + service_id
+data_url = f"{portal}{service_id}/data"
 
-metadata = requests.get(item_url, params={"f": "json"}, timeout=60)
-metadata.raise_for_status()
-response = requests.get(metadata.json()["url"], timeout=120)
-response.raise_for_status()
-service = pd.read_csv(BytesIO(response.content), encoding="utf-8-sig", low_memory=False)
+response = requests.get(data_url, timeout=120)
+with ZipFile(BytesIO(response.content)) as archive:
+    csv_name, = [name for name in archive.namelist() if name.lower().endswith(".csv")]
+    with archive.open(csv_name) as csv_file:
+        service = pd.read_csv(csv_file, encoding="utf-8-sig")
 
-
-service.columns = service.columns.str.split("|", regex=False).str[0].str.strip()
-for field in ["Latitude", "Longitude"]:
-    service[field] = pd.to_numeric(service[field], errors="coerce")
-
-park = service.loc[
-    service["Description"].str.contains("Park", case=False, na=False)
-    & service["Latitude"].between(44.9, 45.6)
-    & service["Longitude"].between(-76.4, -75.2)
-].copy()
-parks = gp.GeoDataFrame(park, geometry=gp.points_from_xy(park.Longitude, park.Latitude),
-                        crs=4326)
-                        
+service.head()
                         
 ```
 
 ## R
 ```{r rservice request dataset}
-
+# basic url
 portal <- "https://www.arcgis.com/sharing/rest/content/items/"
+# specified dataset name
 service_id <- service_results |> 
   filter( title == "2022 Monthly Service Requests") |> 
   pull(id)
-item_url <- paste0(portal, service_id)
-item <- request(item_url) |> req_url_query(f = "json") |>
-  req_perform() |> resp_body_json()
-body <- request(item$url) |> req_timeout(120) |> req_perform() |> resp_body_raw()
-service <- readr::read_csv(body, col_types = cols(.default = col_character()))
-names(service) <- str_trim(str_split_i(names(service), fixed("|"), 1))
-parks <- service |>
-  mutate(across(c(Longitude, Latitude), ~ suppressWarnings(as.numeric(.x)))) |>
-  filter(str_detect(Description, regex("Park", ignore_case = TRUE)),
-         between(Latitude, 44.9, 45.6), between(Longitude, -76.4, -75.2)) |>
-  st_as_sf(coords = c("Longitude", "Latitude"), crs = 4326)
+# full url for the dataset:
+data_url <- paste0(portal, service_id, "/data")
 
+zip_path <- tempfile(fileext = ".zip")
+request(data_url) |> req_timeout(120) |> req_perform(path = zip_path) |> invisible()
+service <- readr::read_csv(zip_path, show_col_types = FALSE)
+
+head(service)
 ```
 
 
@@ -181,7 +170,7 @@ parks <- service |>
 
 ### Static maps
 
-Static plots are great for documents, printing, and small datasets. Ottawa's [municipal ward boundaries](https://maps.ottawa.ca/arcgis/rest/services/AdministrativeAreas/MapServer/0) give the points geographic context. Both maps draw the same ward polygons and place one red point at each park request with a usable location. 
+Static plots are great for documents, printing, and small datasets. Rather than plotting all the exact locations, we'll tally up the number of service requests per City ward that involve parks.   We're loosely defining this as requests whose reason includes the term **\\bparks?\\b** (where the `?` makes the s optional in the regular expression search and the `\\b` defines a word boundary so that we don't grab problems involving **parking**). Ottawa's [municipal ward boundaries](https://maps.ottawa.ca/arcgis/rest/services/AdministrativeAreas/MapServer/0) give the points geographic context.  Each ward polygon is plotted to show the count for its ward. Requests with a missing ward are excluded from the map.
 
 
 
@@ -190,12 +179,19 @@ Static plots are great for documents, printing, and small datasets. Ottawa's [mu
 ## Python
 
 ```{python python-static}
-ward_url = ("https://maps.ottawa.ca/arcgis/rest/services/AdministrativeAreas/"
-            "MapServer/0/query?where=1%3D1&outFields=*&outSR=4326&f=geojson")
-wards = gp.read_file(ward_url).to_crs(26918)
-ax = wards.plot(color="#f3f3ed", edgecolor="#777777", linewidth=0.6, figsize=(8, 6))
-parks.to_crs(26918).plot(ax=ax, color="#b63132", markersize=6, alpha=0.65)
-ax.set(title="Park service requests in Ottawa")
+
+park_reason = service["REASON"].str.contains(r"\bparks?\b", case=False, na=False)
+counts = service.loc[park_reason, "WARD"].dropna().map(unescape).value_counts()
+
+# obtain wards:
+ward_url = "https://services.arcgis.com/G6F8XLCl5KtAlZ2G/arcgis/rest/services/GISADM_EL_Wards_2014/FeatureServer/0/query?where=1%3D1&outFields=WARD_EN&outSR=4326&maxAllowableOffset=0.0001&f=geojson"
+response = requests.get(ward_url, timeout=90)
+response.raise_for_status()
+wards = gp.GeoDataFrame.from_features(response.json()["features"], crs=4326)
+wards["Requests"] = wards["WARD_EN"].map(counts).fillna(0).astype(int)
+ax = wards.to_crs(26918).plot(column="Requests", cmap="YlOrRd", legend=True,
+                              edgecolor="grey", linewidth=0.4, figsize=(8, 6))
+ax.set(title="Park requests by ward, July 2022")
 ax.set_axis_off()
 plt.show()
 ```
@@ -203,30 +199,38 @@ plt.show()
 ## R
 
 ```{r r-static}
-ward_url <- paste0("https://maps.ottawa.ca/arcgis/rest/services/AdministrativeAreas/",
-                   "MapServer/0/query?where=1%3D1&outFields=*&outSR=4326&f=geojson")
-wards <- st_read(ward_url, quiet = TRUE)
-ggplot() +
-  geom_sf(data = wards, fill = "#f3f3ed", colour = "#777777", linewidth = 0.3) +
-  geom_sf(data = parks, colour = "#b63132", size = 1, alpha = 0.65) +
+counts <- service |>
+  filter(str_detect(REASON, 
+                    regex("\\bparks?\\b", ignore_case = TRUE)),
+         !is.na(WARD)) |>
+  # fix a bad encoding of an accent letter
+  mutate(WARD = str_replace_all(WARD, fixed("&#201;"), "É")) |>
+  count(WARD, name = "Requests")
+
+ward_url <- "https://services.arcgis.com/G6F8XLCl5KtAlZ2G/arcgis/rest/services/GISADM_EL_Wards_2014/FeatureServer/0/query?where=1%3D1&outFields=WARD_EN&outSR=4326&maxAllowableOffset=0.0001&f=geojson"
+wards <- st_read(ward_url, quiet = TRUE) |>
+  left_join(counts, by = c("WARD_EN" = "WARD")) |>
+  mutate(Requests = replace_na(Requests, 0L))
+ggplot(wards) +
+  geom_sf(aes(fill = Requests), colour = "grey", linewidth = 0.2) +
+  scale_fill_distiller(palette = "YlOrRd", direction = 1) +
   coord_sf(crs = 26918) +
-  labs(title = "Park service requests in Ottawa") +
-  theme_void()
+  labs(title = "Park requests by ward, July 2022") + theme_void()
 ```
 
 :::
 
-## Interactive Maps: Leaflet
+## Interactive Maps With Leaflet
 
 Interactive maps give you the ability to zoom in and see extra info from hovering over data points. Here we use leaflet to construct javascript plots.   
+
 ::: {.panel-tabset group="language"}
 
 ## Python
 
 ```{python python-park-map}
 #| results: asis
-request_fields = ["Service Request ID", "Description", "Status", "Opened Date", "Ward", "Channel"]
-park_map = parks[request_fields + ["geometry"]].explore(tooltip=request_fields)
+park_map = wards.explore(column="Requests", cmap="YlOrRd", tooltip=["WARD_EN", "Requests"])
 print(park_map._repr_html_())
 ```
 
@@ -244,11 +248,12 @@ hover_labels <- function(points, fields) {
   })
 }
 
-request_fields <- c("Service Request ID", "Description", "Status", "Opened Date", "Ward", "Channel")
-leaflet(parks) |>
+pal <- colorNumeric("YlOrRd", domain = wards$Requests)
+leaflet(wards) |>
   addTiles() |>
-  addCircleMarkers(radius = 5, stroke = FALSE, fillOpacity = 0.75,
-                   label = hover_labels(parks, request_fields))
+  addPolygons(fillColor = ~pal(Requests), fillOpacity = 0.75, color = "grey", weight = 1,
+              label = hover_labels(wards, c("WARD_EN", "Requests"))) |>
+  addLegend(pal = pal, values = ~Requests, title = "Park requests")
 ```
 
 :::
@@ -258,36 +263,43 @@ leaflet(parks) |>
 
 ### Traffic Collisions
 
-The [2020 collision layer](https://services.arcgis.com/G6F8XLCl5KtAlZ2G/arcgis/rest/services/2020_Tabular_Transportation_Collision_Data/FeatureServer/0) supports spatial queries. We ask for sideswipes on the server to reduce the number of results. These show up as impact codes **04 - Sideswipe**, so we use a substring match. Both ArcGIS clients handle the layer's 1,000-record page limit. Hover over a collision to inspect its location, impact type, injury classification, light and road conditions.
+The [2020 collision layer](https://services.arcgis.com/G6F8XLCl5KtAlZ2G/arcgis/rest/services/2020_Tabular_Transportation_Collision_Data/FeatureServer/0) supports spatial queries. We ask for sideswipes on the server to reduce the number of results. These show up as impact codes **04 - Sideswipe**, so we use a substring match. Python requests the results in pages of 1,000. The R client handles pagination automatically. Hover over a collision to inspect its location, impact type, injury classification, light and road conditions.
 
 ::: {.panel-tabset group="language"}
 
 ## Python
 
 ```{python python-collisions}
-from arcgis.features import FeatureLayer
 
-collision_id = item_id(collision_results, "2020 Tabular Transportation Collision Data")
+
+collision_id = collision_results.loc[
+    collision_results["title"] == "2020 Tabular Transportation Collision Data", "id"
+].item().split("_")[0]
 metadata = requests.get(portal + collision_id, params={"f": "json"}, timeout=60)
 metadata.raise_for_status()
 layer_url = metadata.json()["url"].rstrip("/")
 if layer_url.lower().endswith("featureserver"):
-    from arcgis.features import FeatureLayerCollection
-    layer, = FeatureLayerCollection(layer_url).layers
-    layer_url = layer.url
+    info = requests.get(layer_url, params={"f": "json"}, timeout=60)
+    info.raise_for_status()
+    layer, = info.json()["layers"]
+    layer_url = f"{layer_url}/{layer['id']}"
 collision_fields = ["Location", "Initial_Impact_Type", "Classification_of_Accident",
                     "Light", "Road_Surface_Condition"]
-records = FeatureLayer(layer_url).query(
-    where="Initial_Impact_Type LIKE '%Sideswipe%'",
-    out_fields=",".join(collision_fields), out_sr=4326, return_all_records=True
-)
-import json
-traffic = gp.GeoDataFrame.from_features(json.loads(records.to_geojson)["features"], crs=4326)
-traffic = traffic.loc[traffic.geometry.notna()]
-```
+params = {"where": "Initial_Impact_Type LIKE '%Sideswipe%'",
+          "outFields": ",".join(collision_fields), "outSR": 4326, "f": "geojson",
+          "orderByFields": "ObjectId", "resultRecordCount": 1000, "resultOffset": 0}
+features = []
+while True:
+    response = requests.get(layer_url + "/query", params=params, timeout=90)
+    response.raise_for_status()
+    page = response.json()["features"]
+    features.extend(page)
+    if len(page) < 1000:
+        break
+    params["resultOffset"] += len(page)
 
-```{python python-collision-map}
-#| results: asis
+traffic = gp.GeoDataFrame.from_features(features, crs=4326)
+
 collision_map = traffic.explore(tooltip=collision_fields)
 print(collision_map._repr_html_())
 ```
@@ -295,9 +307,10 @@ print(collision_map._repr_html_())
 ## R
 
 ```{r r-collisions}
-library(arcgislayers)
 
-collision_id <- item_id(collision_results, "2020 Tabular Transportation Collision Data")
+collision_id <- collision_results |>
+  filter(title == "2020 Tabular Transportation Collision Data") |> pull(id) |> sub(pattern = "_.*$", replacement = "")
+
 layer <- arc_open(collision_id, token = NULL)
 if (inherits(layer, "FeatureServer")) {
   layer <- get_layer(layer, id = layer$layers$id, token = NULL)
@@ -307,9 +320,7 @@ collision_fields <- c("Location", "Initial_Impact_Type", "Classification_of_Acci
 traffic <- layer |>
   arc_select(fields = collision_fields, where = "Initial_Impact_Type LIKE '%Sideswipe%'",
              crs = st_crs(4326), token = NULL)
-```
 
-```{r r-collision-map}
 leaflet(traffic) |>
   addTiles() |>
   addCircleMarkers(radius = 5, stroke = FALSE, fillOpacity = 0.75,
