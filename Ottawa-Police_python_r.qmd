@@ -179,18 +179,6 @@ shootings.head()
 
 ```
 
-The location of each reported shooting is given in the EPSG:2951 coordinate system, represented in the X and Y columns. In order to plot these points on Open Street Maps, we pass the pandas dataframe to a [Geopandas](https://geopandas.org/en/stable/) dataframe, which is better suited for geographical data. The Geopandas explore function usings libraries folium and mapclassify to plot on open street maps.  
-
-
-
-```{python pshootings map}
-
-geo_df = gp.GeoDataFrame(
-    shootings, geometry=gp.points_from_xy(shootings["x"], shootings["y"]))
-
-geo_df.explore()
-```
-
 [Folium](https://python-visualization.github.io/folium/) lets us make interactive Leaflet maps in Python. The GeoPandas method `.explore()` builds a Folium map and uses OpenStreetMap tiles by default.
 
 We will use the same coordinate conversion for all three maps. ArcGIS tells us which coordinate system the data use through `spatial.sr`. We tell GeoPandas how to interpret the original coordinates, then convert them to longitude and latitude (EPSG 4326).
@@ -198,13 +186,12 @@ We will use the same coordinate conversion for all three maps. ArcGIS tells us w
 ```{python pshootings map}
 #| results: asis
 
-def map_points(data, sr):
+def map_points(data):
     data = data.dropna(subset=["x", "y"])
     points = gp.points_from_xy(data["x"], data["y"])
-    crs = sr.get("latestWkid", sr["wkid"])
-    return gp.GeoDataFrame(data, geometry=points, crs=crs).to_crs(4326)
+    return gp.GeoDataFrame(data, geometry=points, crs=4326)
 
-locations = map_points(shootings[["x", "y"]], shootings.spatial.sr)
+locations = map_points(shootings[["x", "y"]])
 shooting_map = locations.explore(marker_type="marker", tooltip=False)
 
 # Embed the interactive map in the Quarto page.
@@ -277,13 +264,15 @@ bike_thefts.head()
 
 
 ```{python pexpensive bicycle thefts map}
+#| results: asis
 
-geo_df = gp.GeoDataFrame(
-    bike_thefts, geometry=gp.points_from_xy(bike_thefts["x"], bike_thefts["y"]))
+expensive_bikes = bike_thefts.loc[bike_thefts["BIKE_VALUE"] > 2000, ["x", "y"]]
+locations = map_points(expensive_bikes)
 
-geo_df[geo_df["BIKE_VALUE"] > 2000]
-
+bike_map = locations.explore(marker_type="marker", tooltip=False)
+print(bike_map._repr_html_())
 ```
+
 
 ## R
 ```{r rbike thefts dataset}
