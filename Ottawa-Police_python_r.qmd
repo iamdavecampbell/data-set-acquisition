@@ -409,7 +409,7 @@ whole_hour = hour.str.fullmatch(r"[0-9]{1,2}", na=False)
 hour.loc[whole_hour] = hour.loc[whole_hour].str.zfill(2) + ":00"
 break_ins["When"] = weekday + ", at time: " + hour.fillna("Unknown hour")
 
-locations = map_points(break_ins, crime.spatial.sr)
+locations = map_points(break_ins)
 crime_map = locations.explore(
     column="Time of day", categorical=True, categories=periods, cmap=colours,
     legend=True, tooltip=["When"], tooltip_kwds={"labels": False},
